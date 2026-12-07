@@ -88,6 +88,57 @@ EOS
     mkdir -p "$IKP_DIR/root/etc/rc.d"
     ln -sf ../init.d/kpdata "$IKP_DIR/root/etc/rc.d/S98kpdata"
 
+    # 修复 7：防进程退出导致服务"自己停"
+    # koolproxy 3.8.5 是老的 C 程序（内部大量 assert、线程池固定=CPU 数），
+    # 视频站一开就并发上百条 HTTPS 连接，容易 session_create/epoll/内存失败而退出；
+    # 而且 3000 端口残留会让下次拉起时 "can not listen on socket" 立刻退出。
+    # 这里用守护循环兜底：先清残留进程、等端口释放，再拉起；日志写文件而不是灌进 procd 管道。
+    cat > "$KP_DIR/kpguard.sh" <<-'EOS'
+#!/bin/sh
+B=/usr/share/koolproxy/koolproxy
+L=/etc/koolproxy_crash.log
+G=/etc/koolproxy.log
+ulimit -n 32768 2>/dev/null
+ulimit -c 0 2>/dev/null
+while true; do
+	if [ -f "$L" ] && [ "$(wc -l < "$L")" -gt 400 ]; then
+		tail -n 200 "$L" > "$L.t" && mv "$L.t" "$L"
+	fi
+	if [ -f "$G" ] && [ "$(wc -l < "$G")" -gt 2000 ]; then
+		tail -n 800 "$G" > "$G.t" && mv "$G.t" "$G"
+	fi
+	killall -q koolproxy 2>/dev/null
+	n=0
+	while netstat -tln 2>/dev/null | grep -q ':3000 '; do
+		n=$((n+1)); [ "$n" -ge 8 ] && break; sleep 1
+	done
+	s=$(date +%s)
+	echo "$(date '+%F %T') start avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo)k" >> "$L"
+	"$B" --mark --ttl 160 -l 3 >> "$G" 2>&1
+	rc=$?
+	u=$(( $(date +%s) - s ))
+	echo "$(date '+%F %T') EXIT rc=$rc up=${u}s avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo)k" >> "$L"
+	dmesg 2>/dev/null | tail -n 2 | sed 's/^/  dmesg: /' >> "$L"
+	if [ "$u" -lt 20 ]; then sleep 10; else sleep 2; fi
+done
+EOS
+    chmod +x "$KP_DIR/kpguard.sh"
+    sed -i 's#^\([[:space:]]*\)procd_set_param command /usr/share/koolproxy/koolproxy$#\1procd_set_param command /usr/share/koolproxy/kpguard.sh#' "$INIT"
+
+    # 修复 8：koolproxy 的输出灌进 procd 管道，连接一多就会把管道堵死（表现像卡死/退出），改成写日志文件
+    sed -i '/^[[:space:]]*procd_set_param stdout 1[[:space:]]*$/d; /^[[:space:]]*procd_set_param stderr 1[[:space:]]*$/d' "$INIT"
+
+    # 修复 9：/etc/adblocklist/* 是 adblock 插件才有的路径，本固件不存在，去掉 file 监控，避免 procd 误判需要重载
+    sed -i '/procd_set_param file \/etc\/adblocklist/d' "$INIT"
+    mkdir -p "$IKP_DIR/root/etc/adblocklist"
+    : > "$IKP_DIR/root/etc/adblocklist/adblock"
+    : > "$IKP_DIR/root/etc/adblocklist/adblockip"
+
+    # 修复 10（关键，过滤无效的真凶）：配置里 acl 默认是 '1' = KP_HTTP，只拦 80 端口，
+    # 现代站点全走 443，等于没过滤。改成 '2' = KP_HTTPS（80+443 全拦）。
+    sed -i "s/option koolproxy_acl_default '1'/option koolproxy_acl_default '2'/" "$IKP_DIR/root/etc/config/koolproxy"
+    grep -n -E "procd_set_param command|acl_default" "$INIT" "$IKP_DIR/root/etc/config/koolproxy"
+
     chmod +x "$KP_DIR/koolproxy" "$KP_DIR/kpupdate" "$INIT" 2>/dev/null || true
 
     # 原版默认 enabled '0'，刷完要手动开启；这里改为默认启用
